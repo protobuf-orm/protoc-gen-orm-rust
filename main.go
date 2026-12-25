@@ -61,6 +61,7 @@ func generate(req *pluginpb.CodeGeneratorRequest, resp *pluginpb.CodeGeneratorRe
 	if req.GetParameter() == "storage_model" {
 		return storageModel(files, names, resp)
 	}
+	modules := newMessageModules(files)
 	for _, name := range names {
 		f, err := files.FindFileByPath(name)
 		if err != nil {
@@ -76,7 +77,7 @@ func generate(req *pluginpb.CodeGeneratorRequest, resp *pluginpb.CodeGeneratorRe
 			if string(svc.Name()) != string(get.Output().Name())+"Service" {
 				continue
 			}
-			if err := entity(&body, svc, get); err != nil {
+			if err := entity(&body, svc, get, modules); err != nil {
 				return fmt.Errorf("%s: %w", svc.FullName(), err)
 			}
 		}
@@ -110,7 +111,10 @@ func module(root, pkg string) string {
 	return root + "::" + strings.Join(parts, "::")
 }
 
-// Buffa escapes path-only keywords with a suffix, other keywords with r#.
+// Buffa escapes path-only keywords with a suffix, other keywords with r#. This is
+// buffa-codegen 0.8.1 idents::make_field_ident, which names fields and modules of
+// messages, and idents::escape_mod_ident, which names modules of packages; the two
+// differ in their return type only.
 func rustIdent(s string) string {
 	switch s {
 	case "self", "super", "Self", "crate":
@@ -150,7 +154,7 @@ func keyType(f r.FieldDescriptor) (string, error) {
 	return "", fmt.Errorf("unsupported key %s (%s)", f.FullName(), f.Kind())
 }
 
-func entity(out *strings.Builder, svc r.ServiceDescriptor, get r.MethodDescriptor) error {
+func entity(out *strings.Builder, svc r.ServiceDescriptor, get r.MethodDescriptor, modules messageModules) error {
 	field := get.Input().Fields().ByName("ref")
 	if field == nil || field.Message() == nil {
 		return fmt.Errorf("Get request requires a ref message")
@@ -168,7 +172,7 @@ func entity(out *strings.Builder, svc r.ServiceDescriptor, get r.MethodDescripto
 	if err != nil {
 		return err
 	}
-	keyEnum := module("crate::proto", string(ref.ParentFile().Package())) + "::" + strcase.ToSnake(string(ref.Name())) + "::Key"
+	keyEnum := module("crate::proto", string(ref.ParentFile().Package())) + "::" + rustIdent(modules[ref.FullName()]) + "::Key"
 	fmt.Fprintf(out, "\nimpl %s {\n", refType)
 	for i := 0; i < key.Fields().Len(); i++ {
 		f := key.Fields().Get(i)
@@ -177,6 +181,7 @@ func entity(out *strings.Builder, svc r.ServiceDescriptor, get r.MethodDescripto
 			return err
 		}
 		args := []string{"value: " + typ}
+		allow := ""
 		value := "value"
 		if m := f.Message(); m != nil {
 			if strings.HasPrefix(string(m.Name()), string(ref.Name())+"By") {
@@ -188,7 +193,13 @@ func entity(out *strings.Builder, svc r.ServiceDescriptor, get r.MethodDescripto
 					if err != nil {
 						return err
 					}
-					ident := rustIdent(strcase.ToSnake(string(part.Name())))
+					// Buffa names a struct field as the schema does, whatever its
+					// case, and the argument that fills it takes the same name:
+					// two fields that differ in case only stay two arguments.
+					ident := rustIdent(string(part.Name()))
+					if strings.ToLower(ident) != ident {
+						allow = "    #[allow(non_snake_case)]\n"
+					}
 					args = append(args, ident+": "+t)
 					fields = append(fields, ident+": "+ident+".into(),")
 				}
@@ -196,7 +207,7 @@ func entity(out *strings.Builder, svc r.ServiceDescriptor, get r.MethodDescripto
 			}
 			value = "Box::new(" + value + ")"
 		}
-		fmt.Fprintf(out, "    pub fn by_%s(%s) -> Self {\n        Self { key: Some(%s::%s(%s)), ..Default::default() }\n    }\n", strcase.ToSnake(string(f.Name())), strings.Join(args, ", "), keyEnum, strcase.ToPascal(string(f.Name())), value)
+		fmt.Fprintf(out, "%s    pub fn by_%s(%s) -> Self {\n        Self { key: Some(%s::%s(%s)), ..Default::default() }\n    }\n", allow, strcase.ToSnake(string(f.Name())), strings.Join(args, ", "), keyEnum, variantIdent(string(f.Name())), value)
 	}
 	fmt.Fprintf(out, "    pub fn pick(self) -> %s {\n        %s { r#ref: self.into(), ..Default::default() }\n    }\n}\n", request, request)
 	if sel := get.Input().Fields().ByName("select"); sel != nil && sel.Message() != nil {
@@ -206,7 +217,7 @@ func entity(out *strings.Builder, svc r.ServiceDescriptor, get r.MethodDescripto
 		}
 		fmt.Fprintf(out, "\nimpl %s {\n    pub fn with_select(mut self, selection: %s) -> Self {\n        self.select = selection.into();\n        self\n    }\n}\n", request, typ)
 	}
-	service := module("crate::services", string(svc.ParentFile().Package())) + "::" + string(svc.Name())
+	service := module("crate::services", string(svc.ParentFile().Package())) + "::" + traitName(string(svc.Name()))
 	fmt.Fprintf(out, "\npub fn register_%s<T: %s>(router: ::connectrpc::Router, service: ::std::sync::Arc<T>) -> ::connectrpc::Router {\n    %sExt::register(service, router)\n}\n", strcase.ToSnake(string(svc.Name())), service, service)
 	return nil
 }
