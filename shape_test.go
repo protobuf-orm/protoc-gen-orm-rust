@@ -191,3 +191,56 @@ func TestContractThatWorksIsAccepted(t *testing.T) {
 	}
 	expect(t, f, pick, "pub fn by_look(alias: String) -> Self")
 }
+
+// The kinds of key the README says are not handled, each as a key of its own and,
+// where it can be one, as a field of a composite key.
+func TestUnsupportedKeyIsRefused(t *testing.T) {
+	const (
+		color  = `enum_type { name: "Color" value { name: "COLOR_UNSPECIFIED" number: 0 } } `
+		pos    = `message_type { name: "Pos" } `
+		nested = `message_type { name: "Outer" nested_type { name: "Pos" } } `
+		look   = `field { name: "look" number: 2 type: TYPE_MESSAGE type_name: ".a.RowRefByLook" oneof_index: 0 }`
+	)
+	composite := func(field string) string { return `message_type { name: "RowRefByLook" ` + field + `} ` }
+	for name, test := range map[string]struct {
+		contract handwritten
+		want     string
+	}{
+		"enum": {
+			handwritten{more: color, keys: `field { name: "color" number: 2 type: TYPE_ENUM type_name: ".a.Color" oneof_index: 0 }`},
+			"unsupported key a.RowRef.color (enum)",
+		},
+		"enum in a composite": {
+			handwritten{keys: look, more: color + composite(`field { name: "color" number: 1 type: TYPE_ENUM type_name: ".a.Color" }`)},
+			"unsupported key a.RowRefByLook.color (enum)",
+		},
+		"nested message": {
+			handwritten{more: nested, keys: `field { name: "pos" number: 2 type: TYPE_MESSAGE type_name: ".a.Outer.Pos" oneof_index: 0 }`},
+			"nested key type a.Outer.Pos is unsupported: declare it at the top of its file",
+		},
+		"nested message in a composite": {
+			handwritten{keys: look, more: nested + composite(`field { name: "pos" number: 1 type: TYPE_MESSAGE type_name: ".a.Outer.Pos" }`)},
+			"nested key type a.Outer.Pos is unsupported: declare it at the top of its file",
+		},
+		// A oneof has no repeated field, so only a composite can.
+		"repeated in a composite": {
+			handwritten{keys: look, more: composite(`field { name: "tags" number: 1 label: LABEL_REPEATED type: TYPE_STRING }`)},
+			"collection key a.RowRefByLook.tags is unsupported",
+		},
+		"delimited message": {
+			handwritten{more: pos, keys: `field { name: "pos" number: 2 type: TYPE_MESSAGE type_name: ".a.Pos" oneof_index: 0 options { features { message_encoding: DELIMITED } } }`},
+			"unsupported key a.RowRef.pos (group)",
+		},
+		"delimited message in a composite": {
+			handwritten{keys: look, more: pos + composite(`field { name: "pos" number: 1 type: TYPE_MESSAGE type_name: ".a.Pos" options { features { message_encoding: DELIMITED } } }`)},
+			"unsupported key a.RowRefByLook.pos (group)",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := helpers(test.contract.file(t))
+			if want := "a.RowService: " + test.want; err == nil || err.Error() != want {
+				t.Errorf("err=%v\nwant %s\n%s", err, want, got)
+			}
+		})
+	}
+}
