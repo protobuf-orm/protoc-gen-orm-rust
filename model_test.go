@@ -67,3 +67,31 @@ func TestStorageModelOnDelete(t *testing.T) {
 		t.Errorf("on_delete appears %d times, and an edge that says nothing says nothing:\n%s", n, got)
 	}
 }
+
+// A disabled index is no index: the service generator leaves it out of the
+// reference, and a storage generator that read it here would create it.
+func TestStorageModelDisabledIndex(t *testing.T) {
+	f := file(t, `
+		name: "row.proto" package: "row.v1" syntax: "proto3"
+		message_type { name: "Row"
+			field { name: "id" number: 1 type: TYPE_INT32 options { [orm.field] { key: true } } }
+			field { name: "alias" number: 2 type: TYPE_STRING }
+			options { [orm.message] {
+				indexes { name: "live" unique: true refs { name: "alias" number: 2 } }
+				indexes { name: "gone" unique: true disabled: true refs { name: "alias" number: 2 } }
+			} }
+		}
+	`)
+	output := new(pluginpb.CodeGeneratorResponse)
+	if err := generate(&pluginpb.CodeGeneratorRequest{
+		FileToGenerate: []string{f.GetName()},
+		Parameter:      proto.String("storage_model"),
+		ProtoFile:      []*d.FileDescriptorProto{f},
+	}, output); err != nil {
+		t.Fatal(err)
+	}
+	got := output.File[0].GetContent()
+	if !strings.Contains(got, `"name": "live"`) || strings.Contains(got, `"name": "gone"`) {
+		t.Errorf("want the index live and not the index gone:\n%s", got)
+	}
+}

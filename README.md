@@ -17,7 +17,7 @@ The helpers refer to messages and services by the names Buffa 0.8.1 and Connect 
 
 For each ORM entity with a generated Get service, the plugin emits constructors for its key oneof, `pick`, optional `with_select`, and a router registration function. This first implementation handles scalar keys and composite keys containing scalars or top-level message references. Enum and nested message keys report a generation error. Database schema, CRUD implementations, and Payday policy are separate layers.
 
-For a storage generator, run the plugin a second time with `opt: [storage_model]` and `strategy: all`. Its `model.json` records resolved key types, field presence, defaults, immutability, relation targets and what a delete does to an edge's row (`on_delete`, where the schema says it), version and erase markers, and ordered compound indexes. The graph is shared with the upstream ORM service generator. The versioned output is deterministic across input orders. [Directory model](testdata/directory/model.json)
+For a storage generator, run the plugin a second time with `opt: [storage_model]` and `strategy: all`. Its `model.json` records resolved key types, field presence, defaults, immutability, relation targets and what a delete does to an edge's row (`on_delete`, where the schema says it), version and erase markers, and ordered compound indexes, without the disabled ones. The graph is shared with the upstream ORM service generator. The versioned output is deterministic across input orders. [Directory model](testdata/directory/model.json)
 
 ## Test
 
