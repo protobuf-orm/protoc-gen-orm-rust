@@ -44,3 +44,45 @@ func TestAnnotatedService(t *testing.T) {
 		t.Error("expected missing key oneof to be rejected")
 	}
 }
+
+// The parameter is every opt of the invocation, joined with commas.
+func TestParameter(t *testing.T) {
+	f := contract(t, "Row", "alias", "alias")
+	f.MessageType[0].Field = []*d.FieldDescriptorProto{{Name: proto.String("id"), Number: proto.Int32(1), Type: d.FieldDescriptorProto_TYPE_INT32.Enum(), Options: &d.FieldOptions{}}}
+	proto.SetExtension(f.MessageType[0].Field[0].Options, ormpb.E_Field, ormpb.FieldOptions_builder{Key: proto.Bool(true)}.Build())
+	run := func(parameter string) (string, error) {
+		resp := new(pluginpb.CodeGeneratorResponse)
+		err := generate(&pluginpb.CodeGeneratorRequest{
+			FileToGenerate: []string{f.GetName()},
+			Parameter:      proto.String(parameter),
+			ProtoFile:      []*d.FileDescriptorProto{f},
+		}, resp)
+		if err != nil || len(resp.File) != 1 {
+			return "", err
+		}
+		return resp.File[0].GetName(), nil
+	}
+	for parameter, want := range map[string]string{
+		"":                            "a.orm.rs",
+		" ":                           "a.orm.rs",
+		",":                           "a.orm.rs",
+		"storage_model":               "model.json",
+		" storage_model ":             "model.json",
+		"storage_model,":              "model.json",
+		"storage_model,storage_model": "model.json",
+	} {
+		if got, err := run(parameter); err != nil || got != want {
+			t.Errorf("%q: got %q, want %q: err=%v", parameter, got, want, err)
+		}
+	}
+	// The refusal names the option at fault, not the whole list.
+	for parameter, want := range map[string]string{
+		"storage_model,foo=bar": `unexpected plugin parameter "foo=bar"`,
+		"foo, storage_model":    `unexpected plugin parameter "foo"`,
+		"storage_model=true":    `unexpected plugin parameter "storage_model=true"`,
+	} {
+		if _, err := run(parameter); err == nil || err.Error() != want {
+			t.Errorf("%q: err=%v, want %s", parameter, err, want)
+		}
+	}
+}

@@ -49,8 +49,9 @@ func main() {
 func fail(err error) { fmt.Fprintln(os.Stderr, err); os.Exit(1) }
 
 func generate(req *pluginpb.CodeGeneratorRequest, resp *pluginpb.CodeGeneratorResponse) error {
-	if req.GetParameter() != "" && req.GetParameter() != "storage_model" {
-		return fmt.Errorf("unexpected plugin parameter %q", req.GetParameter())
+	opts, err := parseOptions(req.GetParameter())
+	if err != nil {
+		return err
 	}
 	files, err := protodesc.NewFiles(&descriptorpb.FileDescriptorSet{File: req.ProtoFile})
 	if err != nil {
@@ -58,7 +59,7 @@ func generate(req *pluginpb.CodeGeneratorRequest, resp *pluginpb.CodeGeneratorRe
 	}
 	names := append([]string(nil), req.FileToGenerate...)
 	sort.Strings(names)
-	if req.GetParameter() == "storage_model" {
+	if opts.storageModel {
 		return storageModel(files, names, resp)
 	}
 	modules := newMessageModules(files)
@@ -87,6 +88,29 @@ func generate(req *pluginpb.CodeGeneratorRequest, resp *pluginpb.CodeGeneratorRe
 		}
 	}
 	return nil
+}
+
+type options struct {
+	// storageModel asks for model.json in place of the helpers.
+	storageModel bool
+}
+
+// parseOptions reads the parameter as protoc passes it: every opt of the
+// invocation joined with commas. A build tool may write a space or a comma too
+// many, which asks for nothing. An option nobody knows is refused, since ignoring
+// one would hide a misspelled storage_model behind the wrong output.
+func parseOptions(parameter string) (options, error) {
+	var opts options
+	for _, opt := range strings.Split(parameter, ",") {
+		switch opt = strings.TrimSpace(opt); opt {
+		case "":
+		case "storage_model":
+			opts.storageModel = true
+		default:
+			return options{}, fmt.Errorf("unexpected plugin parameter %q", opt)
+		}
+	}
+	return opts, nil
 }
 
 // Buffa emits top-level protobuf messages at the package module root.
