@@ -5,12 +5,12 @@ package main
 import (
 	"fmt"
 	"io"
+	"iter"
 	"os"
 	"path"
 	"sort"
 	"strings"
 
-	"github.com/ettle/strcase"
 	"github.com/protobuf-orm/protobuf-orm/ormpb"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
@@ -49,8 +49,9 @@ func main() {
 func fail(err error) { fmt.Fprintln(os.Stderr, err); os.Exit(1) }
 
 func generate(req *pluginpb.CodeGeneratorRequest, resp *pluginpb.CodeGeneratorResponse) error {
-	if req.GetParameter() != "" && req.GetParameter() != "storage_model" {
-		return fmt.Errorf("unexpected plugin parameter %q", req.GetParameter())
+	opts, err := parseOptions(req.GetParameter())
+	if err != nil {
+		return err
 	}
 	files, err := protodesc.NewFiles(&descriptorpb.FileDescriptorSet{File: req.ProtoFile})
 	if err != nil {
@@ -58,25 +59,32 @@ func generate(req *pluginpb.CodeGeneratorRequest, resp *pluginpb.CodeGeneratorRe
 	}
 	names := append([]string(nil), req.FileToGenerate...)
 	sort.Strings(names)
-	if req.GetParameter() == "storage_model" {
+	if opts.storageModel {
 		return storageModel(files, names, resp)
 	}
+	// Every contract is looked at before any is written, since one can be at odds
+	// with another.
+	shapes := newShapes()
+	for _, name := range names {
+		f, err := files.FindFileByPath(name)
+		if err != nil {
+			return err
+		}
+		for svc, get := range contracts(f) {
+			if err := shapes.check(svc, get); err != nil {
+				return fmt.Errorf("%s: %w", svc.FullName(), err)
+			}
+		}
+	}
+	modules := newMessageModules(files)
 	for _, name := range names {
 		f, err := files.FindFileByPath(name)
 		if err != nil {
 			return err
 		}
 		var body strings.Builder
-		for i := 0; i < f.Services().Len(); i++ {
-			svc := f.Services().Get(i)
-			get := svc.Methods().ByName("Get")
-			if get == nil || !proto.HasExtension(get.Output().Options(), ormpb.E_Message) {
-				continue
-			}
-			if string(svc.Name()) != string(get.Output().Name())+"Service" {
-				continue
-			}
-			if err := entity(&body, svc, get); err != nil {
+		for svc, get := range contracts(f) {
+			if err := entity(&body, svc, get, modules); err != nil {
 				return fmt.Errorf("%s: %w", svc.FullName(), err)
 			}
 		}
@@ -88,10 +96,54 @@ func generate(req *pluginpb.CodeGeneratorRequest, resp *pluginpb.CodeGeneratorRe
 	return nil
 }
 
-// Buffa emits top-level protobuf messages at the package module root.
-func messageType(m r.MessageDescriptor) (string, error) {
+// contracts yields the services of a file that serve an ORM entity, each with its
+// Get method.
+func contracts(f r.FileDescriptor) iter.Seq2[r.ServiceDescriptor, r.MethodDescriptor] {
+	return func(yield func(r.ServiceDescriptor, r.MethodDescriptor) bool) {
+		for i := 0; i < f.Services().Len(); i++ {
+			svc := f.Services().Get(i)
+			get := svc.Methods().ByName("Get")
+			if get == nil || !proto.HasExtension(get.Output().Options(), ormpb.E_Message) {
+				continue
+			}
+			if string(svc.Name()) != string(get.Output().Name())+"Service" {
+				continue
+			}
+			if !yield(svc, get) {
+				return
+			}
+		}
+	}
+}
+
+type options struct {
+	// storageModel asks for model.json in place of the helpers.
+	storageModel bool
+}
+
+// parseOptions reads the parameter as protoc passes it: every opt of the
+// invocation joined with commas. A build tool may write a space or a comma too
+// many, which asks for nothing. An option nobody knows is refused, since ignoring
+// one would hide a misspelled storage_model behind the wrong output.
+func parseOptions(parameter string) (options, error) {
+	var opts options
+	for _, opt := range strings.Split(parameter, ",") {
+		switch opt = strings.TrimSpace(opt); opt {
+		case "":
+		case "storage_model":
+			opts.storageModel = true
+		default:
+			return options{}, fmt.Errorf("unexpected plugin parameter %q", opt)
+		}
+	}
+	return opts, nil
+}
+
+// Buffa emits top-level protobuf messages at the package module root. The role is
+// what the contract uses the message for, and is there for the error.
+func messageType(m r.MessageDescriptor, role string) (string, error) {
 	if _, nested := m.Parent().(r.MessageDescriptor); nested {
-		return "", fmt.Errorf("nested key type %s is unsupported", m.FullName())
+		return "", fmt.Errorf("nested %s type %s is unsupported: declare it at the top of its file", role, m.FullName())
 	}
 	pkg := string(m.ParentFile().Package())
 	if pkg == "google.protobuf" {
@@ -110,7 +162,10 @@ func module(root, pkg string) string {
 	return root + "::" + strings.Join(parts, "::")
 }
 
-// Buffa escapes path-only keywords with a suffix, other keywords with r#.
+// Buffa escapes path-only keywords with a suffix, other keywords with r#. This is
+// buffa-codegen 0.8.1 idents::make_field_ident, which names fields and modules of
+// messages, and idents::escape_mod_ident, which names modules of packages; the two
+// differ in their return type only.
 func rustIdent(s string) string {
 	switch s {
 	case "self", "super", "Self", "crate":
@@ -127,7 +182,7 @@ func keyType(f r.FieldDescriptor) (string, error) {
 	}
 	switch f.Kind() {
 	case r.MessageKind:
-		return messageType(f.Message())
+		return messageType(f.Message(), "key")
 	case r.BoolKind:
 		return "bool", nil
 	case r.StringKind:
@@ -150,25 +205,19 @@ func keyType(f r.FieldDescriptor) (string, error) {
 	return "", fmt.Errorf("unsupported key %s (%s)", f.FullName(), f.Kind())
 }
 
-func entity(out *strings.Builder, svc r.ServiceDescriptor, get r.MethodDescriptor) error {
-	field := get.Input().Fields().ByName("ref")
-	if field == nil || field.Message() == nil {
-		return fmt.Errorf("Get request requires a ref message")
-	}
-	ref := field.Message()
+// entity writes the helpers of a contract that shapes.check has passed.
+func entity(out *strings.Builder, svc r.ServiceDescriptor, get r.MethodDescriptor, modules messageModules) error {
+	ref := get.Input().Fields().ByName("ref").Message()
 	key := ref.Oneofs().ByName("key")
-	if key == nil {
-		return fmt.Errorf("%s requires a key oneof", ref.FullName())
-	}
-	refType, err := messageType(ref)
+	refType, err := messageType(ref, "ref")
 	if err != nil {
 		return err
 	}
-	request, err := messageType(get.Input())
+	request, err := messageType(get.Input(), "request")
 	if err != nil {
 		return err
 	}
-	keyEnum := module("crate::proto", string(ref.ParentFile().Package())) + "::" + strcase.ToSnake(string(ref.Name())) + "::Key"
+	keyEnum := module("crate::proto", string(ref.ParentFile().Package())) + "::" + rustIdent(modules[ref.FullName()]) + "::Key"
 	fmt.Fprintf(out, "\nimpl %s {\n", refType)
 	for i := 0; i < key.Fields().Len(); i++ {
 		f := key.Fields().Get(i)
@@ -177,9 +226,10 @@ func entity(out *strings.Builder, svc r.ServiceDescriptor, get r.MethodDescripto
 			return err
 		}
 		args := []string{"value: " + typ}
+		allow := ""
 		value := "value"
 		if m := f.Message(); m != nil {
-			if strings.HasPrefix(string(m.Name()), string(ref.Name())+"By") {
+			if isComposite(ref, m) {
 				var fields []string
 				args = nil
 				for j := 0; j < m.Fields().Len(); j++ {
@@ -188,7 +238,13 @@ func entity(out *strings.Builder, svc r.ServiceDescriptor, get r.MethodDescripto
 					if err != nil {
 						return err
 					}
-					ident := rustIdent(strcase.ToSnake(string(part.Name())))
+					// Buffa names a struct field as the schema does, whatever its
+					// case, and the argument that fills it takes the same name:
+					// two fields that differ in case only stay two arguments.
+					ident := rustIdent(string(part.Name()))
+					if strings.ToLower(ident) != ident {
+						allow = "    #[allow(non_snake_case)]\n"
+					}
 					args = append(args, ident+": "+t)
 					fields = append(fields, ident+": "+ident+".into(),")
 				}
@@ -196,17 +252,17 @@ func entity(out *strings.Builder, svc r.ServiceDescriptor, get r.MethodDescripto
 			}
 			value = "Box::new(" + value + ")"
 		}
-		fmt.Fprintf(out, "    pub fn by_%s(%s) -> Self {\n        Self { key: Some(%s::%s(%s)), ..Default::default() }\n    }\n", strcase.ToSnake(string(f.Name())), strings.Join(args, ", "), keyEnum, strcase.ToPascal(string(f.Name())), value)
+		fmt.Fprintf(out, "%s    pub fn %s(%s) -> Self {\n        Self { key: Some(%s::%s(%s)), ..Default::default() }\n    }\n", allow, accessor(f), strings.Join(args, ", "), keyEnum, variantIdent(string(f.Name())), value)
 	}
 	fmt.Fprintf(out, "    pub fn pick(self) -> %s {\n        %s { r#ref: self.into(), ..Default::default() }\n    }\n}\n", request, request)
 	if sel := get.Input().Fields().ByName("select"); sel != nil && sel.Message() != nil {
-		typ, err := messageType(sel.Message())
+		typ, err := messageType(sel.Message(), "select")
 		if err != nil {
 			return err
 		}
 		fmt.Fprintf(out, "\nimpl %s {\n    pub fn with_select(mut self, selection: %s) -> Self {\n        self.select = selection.into();\n        self\n    }\n}\n", request, typ)
 	}
-	service := module("crate::services", string(svc.ParentFile().Package())) + "::" + string(svc.Name())
-	fmt.Fprintf(out, "\npub fn register_%s<T: %s>(router: ::connectrpc::Router, service: ::std::sync::Arc<T>) -> ::connectrpc::Router {\n    %sExt::register(service, router)\n}\n", strcase.ToSnake(string(svc.Name())), service, service)
+	service := module("crate::services", string(svc.ParentFile().Package())) + "::" + traitName(string(svc.Name()))
+	fmt.Fprintf(out, "\npub fn %s<T: %s>(router: ::connectrpc::Router, service: ::std::sync::Arc<T>) -> ::connectrpc::Router {\n    %sExt::register(service, router)\n}\n", registration(svc), service, service)
 	return nil
 }
